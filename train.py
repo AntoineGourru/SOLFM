@@ -22,6 +22,14 @@ from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 parser = argparse.ArgumentParser(description="One-pass Qwen3 training / SOL priming")
 parser.add_argument("--diagnose-only", action="store_true", help="Compare pretrained and saved Stage 1 predictions at several noise levels; no training or checkpoint writes")
 parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="both")
+parser.add_argument("--noise-schedule", type=float, nargs="+",
+                    default=[0.01, 0.02, 0.03, 0.05, 0.075, 0.10],
+                    help="Stage 1 noise per epoch; number of values sets number of epochs")
+parser.add_argument("--val-noise", type=float, default=0.10,
+                    help="Fixed validation noise for best checkpoint selection (default: 0.10)")
+parser.add_argument("--diagnostic-noise-levels", type=float, nargs="+",
+                    default=[0.0, 0.03, 0.05, 0.1, 0.5, 0.8, 1.0],
+                    help="Noise levels for real-token diagnostics before training and after each epoch")
 parser.add_argument("--smoke", action="store_true", help="Small test in a separate output directory")
 parser.add_argument("--microbatch", type=int, default=64)
 parser.add_argument("--chunk-size", type=int, default=100,
@@ -37,6 +45,11 @@ parser.add_argument("--force-retrain-stage1", action="store_true")
 parser.add_argument("--output-dir", type=Path, default=Path("runs"))
 parser.add_argument("--assets-dir", type=Path, default=Path("assets"))
 args = parser.parse_args()
+for option, values in (("--noise-schedule", args.noise_schedule),
+                       ("--val-noise", [args.val_noise]),
+                       ("--diagnostic-noise-levels", args.diagnostic_noise_levels)):
+    if any(not math.isfinite(x) or not 0 <= x <= 1 for x in values):
+        parser.error(f"{option}: all noise levels must be finite and in [0, 1]")
 if args.chunk_size < 1:
     parser.error("--chunk-size must be positive")
 if args.log_every < 1:
@@ -63,8 +76,9 @@ N_VALID = 16 if args.smoke else 128
 BATCH_SIZE = 8 if args.smoke and not args.smoke_full_batch else args.effective_batch
 MICROBATCH = 2 if args.smoke and not args.smoke_full_batch else args.microbatch
 assert 0 < MICROBATCH <= BATCH_SIZE and BATCH_SIZE % MICROBATCH == 0
-S = 0.8
-NOISE_SCHEDULE = (0.5,) if args.smoke else (0.5, 0.6, 0.7) + (0.8,) * 3
+S = args.val_noise
+NOISE_SCHEDULE = tuple(args.noise_schedule[:1] if args.smoke else args.noise_schedule)
+DIAGNOSTIC_NOISE_LEVELS = tuple(dict.fromkeys(args.diagnostic_noise_levels))
 STAGE1_LR = 1e-5
 # Preserve the actual notebook code: both the input embeddings and LM head are frozen.
 FREEZE_EMBEDDINGS = not args.unfreeze_embeddings
@@ -115,6 +129,9 @@ print('Effective batch:', BATCH_SIZE, '| microbatch:', MICROBATCH, '| accumulati
 print('Output:', CHECKPOINT_DIR.resolve())
 print(f'Filesystem free space (not user quota): {shutil.disk_usage(CHECKPOINT_DIR).free / 1024**3:.1f} GiB')
 print('Stage selection:', args.stage, '| smoke:', args.smoke, '| log interval:', args.log_every)
+print('Stage 1 noise schedule:', list(NOISE_SCHEDULE))
+print('Fixed checkpoint validation noise:', S)
+print('Diagnostic noise levels:', list(DIAGNOSTIC_NOISE_LEVELS))
 
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
@@ -351,7 +368,7 @@ def save_history(rows, name):
 
 
 @torch.no_grad()
-def diagnose_predictions(label):
+def diagnose_predictions(label, epoch=None):
     """Use identical Gaussian draws at each noise level and for both models."""
     model.eval()
     diagnostic_batch = min(8, MICROBATCH)
@@ -360,7 +377,7 @@ def diagnose_predictions(label):
     table = model.get_input_embeddings().weight.detach().float()
     print(f'Embedding std={table.std().item():.6f} | EPS_STD={EPS_STD:g}')
     del table
-    for noise in (0.0, 0.5, 0.8, 1.0):
+    for noise in DIAGNOSTIC_NOISE_LEVELS:
         n = correct = top5 = 0
         loss_sum = confidence = 0.0
         pred_counts = torch.zeros(model.config.vocab_size, dtype=torch.long)
@@ -392,11 +409,25 @@ def diagnose_predictions(label):
             vals, idx = counts.topk(5)
             return ', '.join(f'{tokenizer.decode([i])!r}: {v/max(n, 1):.1%}'
                              for i, v in zip(idx.tolist(), vals.tolist()) if v)
-        print(f'[diagnostic {label}] noise={noise:.1f} | CE_real={loss_sum/max(n,1):.4f} '
+        print(f'[diagnostic {label}] noise={noise:.3g} | CE_real={loss_sum/max(n,1):.4f} '
               f'| acc={correct/max(n,1):.2%} | top5={top5/max(n,1):.2%} '
               f'| mean p_max={confidence/max(n,1):.2%} | n={n}')
         print('  Predicted top tokens:', frequent(pred_counts))
         print('  Target top tokens:   ', frequent(target_counts))
+        if epoch is not None:
+            # Diagnostic CE excludes EOS, unlike the checkpoint-selection CE.
+            mode_count, mode_id = pred_counts.max(dim=0)
+            append_metrics('stage1_noise_diagnostics.csv', {
+                'job_id': os.getenv('SLURM_JOB_ID', 'local'),
+                'epoch': epoch, 'label': label, 'noise': noise,
+                'ce_real': loss_sum / max(n, 1), 'accuracy': correct / max(n, 1),
+                'top5_accuracy': top5 / max(n, 1), 'mean_p_max': confidence / max(n, 1),
+                'n_real_tokens': n, 'mode_token_id': mode_id.item(),
+                'mode_token': repr(tokenizer.decode([mode_id.item()])),
+                'mode_fraction': mode_count.item() / max(n, 1),
+                'predicted_top_tokens': frequent(pred_counts),
+                'target_top_tokens': frequent(target_counts),
+            })
     torch.cuda.empty_cache()
 
 
@@ -457,6 +488,7 @@ else:
         print(f'Initial pretrained at noise={S}: CE {initial_loss:.4f}, acc {initial_acc:.2%}')
         stage1_history = []
         best_val_loss = float('inf')
+        diagnose_predictions('pretrained', epoch=0)
 
     for epoch in range(start_epoch, len(NOISE_SCHEDULE) + 1):
         noise = NOISE_SCHEDULE[epoch - 1]
@@ -465,7 +497,7 @@ else:
         epoch_start = time.monotonic()
         total_tokens = 0
         torch.cuda.reset_peak_memory_stats()
-        print(f'[stage1] Starting epoch {epoch}/{len(NOISE_SCHEDULE)} | noise={noise:.2f}')
+        print(f'[stage1] Starting epoch {epoch}/{len(NOISE_SCHEDULE)} | noise={noise:.3g}')
         for batch_idx, (batch_ids, batch_labels) in enumerate(train_loader, 1):
             optimizer.zero_grad(set_to_none=True)
             # Exact token-weighted CE across microbatches; one optimizer step per effective batch.
@@ -509,11 +541,11 @@ else:
                        'target_tokens_per_second': rate, 'elapsed_s': elapsed, **gpu}
                 append_metrics('stage1_updates.csv', row)
                 print(f'[stage1] epoch {epoch}/{len(NOISE_SCHEDULE)} | update {batch_idx}/{len(train_loader)} '
-                      f'({batch_idx / len(train_loader):.1%}) | noise={noise:.2f} | CE={batch_loss:.4f} '
+                      f'({batch_idx / len(train_loader):.1%}) | noise={noise:.3g} | CE={batch_loss:.4f} '
                       f'| mean CE={train_total / batch_idx:.4f} | batch acc={acc:.2%} '
                       f'| grad={grad:.3f} | lr={row["lr"]:.1e} | {rate:,.0f} target tok/s '
                       f'| {gpu_text(gpu)} | epoch ETA={duration(eta)}', flush=True)
-        print(f'[stage1] Epoch training done in {duration(time.monotonic() - epoch_start)}; validating at noise={S:.2f} ...')
+        print(f'[stage1] Epoch training done in {duration(time.monotonic() - epoch_start)}; validating at noise={S:.3g} ...')
         val_loss, val_acc = eval_stage1(noise_level=S)
         row = {'epoch': epoch, 'noise_level': noise, 'train_loss': train_total / len(train_loader),
                'val_loss': val_loss, 'val_acc': val_acc}
@@ -531,6 +563,7 @@ else:
                      'best_val_loss': best_val_loss, 'rng_cpu': torch.get_rng_state(),
                      'rng_cuda': torch.cuda.get_rng_state()}, STAGE1_LATEST_PATH)
         save_history(stage1_history, 'stage1_history.csv')
+        diagnose_predictions(f'stage1_epoch_{epoch}', epoch=epoch)
     del optimizer, scaler
     model.zero_grad(set_to_none=True)
     torch.cuda.empty_cache()
