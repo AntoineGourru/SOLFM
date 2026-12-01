@@ -20,6 +20,7 @@ from datasets import load_from_disk
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
 parser = argparse.ArgumentParser(description="One-pass Qwen3 training / SOL priming")
+parser.add_argument("--diagnose-only", action="store_true", help="Compare pretrained and saved Stage 1 predictions at several noise levels; no training or checkpoint writes")
 parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="both")
 parser.add_argument("--smoke", action="store_true", help="Small test in a separate output directory")
 parser.add_argument("--microbatch", type=int, default=64)
@@ -347,6 +348,67 @@ def atomic_save(payload, path):
 
 def save_history(rows, name):
     pd.DataFrame(rows).to_csv(CHECKPOINT_DIR / name, index=False)
+
+
+@torch.no_grad()
+def diagnose_predictions(label):
+    """Use identical Gaussian draws at each noise level and for both models."""
+    model.eval()
+    diagnostic_batch = min(8, MICROBATCH)
+    loader = DataLoader(valid_data, batch_size=diagnostic_batch, shuffle=False)
+    print(f'\n=== DIAGNOSTIC {label} | real non-EOS tokens only | batch={diagnostic_batch} ===')
+    table = model.get_input_embeddings().weight.detach().float()
+    print(f'Embedding std={table.std().item():.6f} | EPS_STD={EPS_STD:g}')
+    del table
+    for noise in (0.0, 0.5, 0.8, 1.0):
+        n = correct = top5 = 0
+        loss_sum = confidence = 0.0
+        pred_counts = torch.zeros(model.config.vocab_size, dtype=torch.long)
+        target_counts = torch.zeros_like(pred_counts)
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.manual_seed(123)
+            for ids, labels in loader:
+                ids, labels = ids.to(DEVICE), labels.to(DEVICE)
+                with torch.autocast('cuda', dtype=AMP_DTYPE):
+                    logits = predict_noisy(ids, noise_level=noise)
+                target = labels[:, 1:]
+                real = (target != -100) & (target != EOS_ID)
+                y = target[real]
+                if not y.numel():
+                    continue
+                z = logits[real].float()
+                values, indices = z.topk(5, dim=-1)
+                pred = indices[:, 0]
+                lse = z.logsumexp(dim=-1)
+                loss_sum += (lse - z.gather(1, y[:, None]).squeeze(1)).sum().item()
+                confidence += (values[:, 0] - lse).exp().sum().item()
+                n += y.numel()
+                correct += (pred == y).sum().item()
+                top5 += (indices == y[:, None]).any(-1).sum().item()
+                pred_counts += torch.bincount(pred.cpu(), minlength=pred_counts.numel())
+                target_counts += torch.bincount(y.cpu(), minlength=target_counts.numel())
+                del logits, z, values, indices, lse
+        def frequent(counts):
+            vals, idx = counts.topk(5)
+            return ', '.join(f'{tokenizer.decode([i])!r}: {v/max(n, 1):.1%}'
+                             for i, v in zip(idx.tolist(), vals.tolist()) if v)
+        print(f'[diagnostic {label}] noise={noise:.1f} | CE_real={loss_sum/max(n,1):.4f} '
+              f'| acc={correct/max(n,1):.2%} | top5={top5/max(n,1):.2%} '
+              f'| mean p_max={confidence/max(n,1):.2%} | n={n}')
+        print('  Predicted top tokens:', frequent(pred_counts))
+        print('  Target top tokens:   ', frequent(target_counts))
+    torch.cuda.empty_cache()
+
+
+if args.diagnose_only:
+    if not STAGE1_BEST_PATH.is_file():
+        raise FileNotFoundError(f'No Stage 1 checkpoint: {STAGE1_BEST_PATH}')
+    diagnose_predictions('pretrained')
+    checkpoint = restore_stage1()
+    print(f'Diagnosing checkpoint epoch {checkpoint["epoch"]}; saved noisy CE={checkpoint["val_loss"]:.4f}')
+    del checkpoint
+    diagnose_predictions('stage1')
+    raise SystemExit(0)
 
 
 if args.stage == 'stage2':
