@@ -7,10 +7,10 @@ Converted from `OnePassInitial_SOL_clean(3).ipynb`. Single H100 GPU, no Jupyter 
 From your local computer, using your existing SSH alias:
 
 ```bash
-scp onepass_jeanzay_h100_v2.zip jeanzay:~/
+scp onepass_jeanzay_h100_v3.zip jeanzay:~/
 ssh jeanzay
 cd "$WORK"
-unzip ~/onepass_jeanzay_h100_v2.zip
+unzip ~/onepass_jeanzay_h100_v3.zip
 cd onepass_jeanzay
 bash setup.sh
 ```
@@ -128,3 +128,18 @@ If it runs out of GPU memory, test microbatch 32 with a separate output director
 Stage 1 logs the current CE, mean optimizer-update CE, current batch real-token accuracy (excluding padding and EOS), pre-clipping gradient norm, learning rate, cumulative target tokens/s, allocated and reserved PyTorch VRAM, per-epoch peaks and training-only epoch ETA. Validation prints CE, noisy-input perplexity and real-token accuracy. Stage 2 logs SOL_real, SOL_self, their difference, recent mean loss, gradient norm, steps/s, VRAM and ETA. It does not optimize CE. The SOL batch remains 16 in full training: increasing it changes the empirical SOL objective. Per-step/interval CSV files (`stage1_updates.csv`, `stage2_updates.csv`) are flushed as training progresses; repeated attempts append rows, identifiable by SLURM job ID. Existing epoch/final CSV and plots remain available. Use `--log-every 1` for every update or the default 10 for lower overhead. ETA is an estimate based on observed training speed and excludes later validation/checkpoint overhead. VRAM is PyTorch allocator memory, not total device usage from nvidia-smi.
 
 Update an existing Git checkout by replacing `train.py`, `train.slurm` and `README.md`; no new dependencies or setup are required. Commit and push those files, then pull on Jean Zay. GPU memory at microbatch 64 has not been measured on the cluster, and numerical results can differ with changed microbatch size.
+
+## 8. Configurable chunk size (v3)
+
+Use `--chunk-size N` at submission to change the number of tokens in each chunk (positive integer, default 100). This sets Stage 1 input length and the Stage 2 SOL generation horizon together. Stage 1 stores N+1 positions per example for shifted next-token targets, including padding when needed. The real SOL chunks, quantile weights, and generated samples all follow N. The Stage 1 checkpoint config already records chunk size; the Stage 2 checkpoint now records it explicitly as well. The startup log displays chunk size, padded sequence length and SOL horizon.
+
+Example with 50-token chunks and microbatch 128:
+
+```bash
+bash submit.sh --smoke --smoke-full-batch --chunk-size 50 --microbatch 128 --log-every 1 --output-dir "$WORK/SOLFM_runs_mb128"
+bash submit.sh --chunk-size 50 --microbatch 128 --output-dir "$WORK/SOLFM_runs_mb128"
+```
+
+For chunk sizes other than 100, a `chunk_N` directory is added beneath the output root, before `full`, `smoke`, or `smoke_full_batch`. For example, the full run above saves to `$WORK/SOLFM_runs_mb128/chunk_50/full/frozen/`. The default 100-token paths and Stage 1 checkpoint format remain unchanged. The legacy Stage 1 best checkpoint filename is retained for all chunk sizes. Use the same chunk size, microbatch and output root when resuming or launching Stage 2 separately. Do not run simultaneous jobs with identical output paths.
+
+Longer chunks increase activation and logits memory; SOL quantile-weight storage scales quadratically with chunk size. Smoke-test the requested length and microbatch before running full training. The number of training passages stays fixed, but chunk count, optimizer updates per epoch, and validation token count can change with chunk size. Other hyperparameters and module configuration are unchanged. No new dependencies are needed; update `train.py` and `README.md` in an existing v2 checkout.

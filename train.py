@@ -23,6 +23,8 @@ parser = argparse.ArgumentParser(description="One-pass Qwen3 training / SOL prim
 parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="both")
 parser.add_argument("--smoke", action="store_true", help="Small test in a separate output directory")
 parser.add_argument("--microbatch", type=int, default=64)
+parser.add_argument("--chunk-size", type=int, default=100,
+                    help="Token chunk size for Stage 1 and SOL generation horizon (default: 100)")
 parser.add_argument("--smoke-full-batch", action="store_true", help="Use full Stage 1 batch settings on a small dataset (requires --smoke)")
 parser.add_argument("--log-every", type=int, default=10, help="Log every N Stage 1 optimizer updates and SOL steps")
 parser.add_argument("--effective-batch", type=int, default=256)
@@ -34,6 +36,8 @@ parser.add_argument("--force-retrain-stage1", action="store_true")
 parser.add_argument("--output-dir", type=Path, default=Path("runs"))
 parser.add_argument("--assets-dir", type=Path, default=Path("assets"))
 args = parser.parse_args()
+if args.chunk_size < 1:
+    parser.error("--chunk-size must be positive")
 if args.log_every < 1:
     parser.error("--log-every must be positive")
 if args.smoke_full_batch and not args.smoke:
@@ -50,7 +54,7 @@ GENERATOR_NAME = 'Qwen/Qwen3-0.6B-Base'
 DATASET_CONFIG = 'wikitext-103-raw-v1'
 MODEL_PATH = args.assets_dir / 'qwen3-0.6b-base'
 DATA_PATH = args.assets_dir / 'wikitext-103-raw-v1'
-CHUNK_SIZE = 100
+CHUNK_SIZE = args.chunk_size
 MAX_LEN = CHUNK_SIZE + 1
 HORIZON = CHUNK_SIZE
 N_TRAIN_DOCS = (max(256, args.effective_batch) if args.smoke_full_batch else 64) if args.smoke else args.train_docs
@@ -64,7 +68,9 @@ STAGE1_LR = 1e-5
 # Preserve the actual notebook code: both the input embeddings and LM head are frozen.
 FREEZE_EMBEDDINGS = not args.unfreeze_embeddings
 RUN_SUFFIX = '_frozen_emb' if FREEZE_EMBEDDINGS else ''
-CHECKPOINT_DIR = args.output_dir / ('smoke_full_batch' if args.smoke_full_batch else 'smoke' if args.smoke else 'full') / ('frozen' if FREEZE_EMBEDDINGS else 'unfrozen')
+# Preserve existing 100-token run paths; isolate all other chunk sizes.
+OUTPUT_ROOT = args.output_dir if CHUNK_SIZE == 100 else args.output_dir / f'chunk_{CHUNK_SIZE}'
+CHECKPOINT_DIR = OUTPUT_ROOT / ('smoke_full_batch' if args.smoke_full_batch else 'smoke' if args.smoke else 'full') / ('frozen' if FREEZE_EMBEDDINGS else 'unfrozen')
 CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 STAGE1_BEST_PATH = CHECKPOINT_DIR / f'stage1_best_10token{RUN_SUFFIX}.pt'
 STAGE1_LATEST_PATH = CHECKPOINT_DIR / 'stage1_latest.pt'
@@ -103,6 +109,7 @@ def append_metrics(name, row):
 print('GPU:', torch.cuda.get_device_name(0), '| AMP:', AMP_DTYPE)
 print('GPU capacity:', round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2), 'GiB')
 print('PyTorch:', torch.__version__, '| CUDA:', torch.version.cuda, '| SLURM job:', os.getenv('SLURM_JOB_ID', 'local'))
+print('Chunk size:', CHUNK_SIZE, '| padded sequence length:', MAX_LEN, '| SOL horizon:', HORIZON)
 print('Effective batch:', BATCH_SIZE, '| microbatch:', MICROBATCH, '| accumulation:', BATCH_SIZE // MICROBATCH)
 print('Output:', CHECKPOINT_DIR.resolve())
 print(f'Filesystem free space (not user quota): {shutil.disk_usage(CHECKPOINT_DIR).free / 1024**3:.1f} GiB')
@@ -504,7 +511,7 @@ with torch.no_grad():
             total += mask.sum().item()
 
             for j in range(len(ids)):
-                if mask[j].sum().item() >= 8:
+                if mask[j].sum().item() >= min(8, CHUNK_SIZE):
                     examples.append((ids[j, 0].item(), target[j][mask[j]].cpu(), pred[j][mask[j]].cpu()))
 
 acc = correct / max(total, 1)
@@ -700,6 +707,9 @@ if RUN_STAGE2:
         'stage1_source': str(STAGE1_BEST_PATH.resolve()),
         'freeze_embeddings': bool(FREEZE_EMBEDDINGS),
         'steps': SOL_STEPS,
+        'chunk_size': CHUNK_SIZE,
+        'horizon': HORIZON,
+        'config': _checkpoint_config(),
         'sol_config': {'L_XI': SOL_L_XI, 'L_G': SOL_L_G,
                        'M': SOL_M, 'gp_length': SOL_GP_LENGTH},
     }
