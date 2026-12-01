@@ -1,5 +1,9 @@
 # Adapted from OnePassInitial_SOL_clean(3).ipynb; see README for changes.
 import argparse
+import csv
+import math
+import shutil
+import time
 import os
 import random
 from pathlib import Path
@@ -18,7 +22,9 @@ from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 parser = argparse.ArgumentParser(description="One-pass Qwen3 training / SOL priming")
 parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="both")
 parser.add_argument("--smoke", action="store_true", help="Small test in a separate output directory")
-parser.add_argument("--microbatch", type=int, default=16)
+parser.add_argument("--microbatch", type=int, default=64)
+parser.add_argument("--smoke-full-batch", action="store_true", help="Use full Stage 1 batch settings on a small dataset (requires --smoke)")
+parser.add_argument("--log-every", type=int, default=10, help="Log every N Stage 1 optimizer updates and SOL steps")
 parser.add_argument("--effective-batch", type=int, default=256)
 parser.add_argument("--train-docs", type=int, default=50000)
 parser.add_argument("--sol-steps", type=int, default=500)
@@ -28,6 +34,10 @@ parser.add_argument("--force-retrain-stage1", action="store_true")
 parser.add_argument("--output-dir", type=Path, default=Path("runs"))
 parser.add_argument("--assets-dir", type=Path, default=Path("assets"))
 args = parser.parse_args()
+if args.log_every < 1:
+    parser.error("--log-every must be positive")
+if args.smoke_full_batch and not args.smoke:
+    parser.error("--smoke-full-batch requires --smoke")
 SEED = 0
 random.seed(SEED)
 np.random.seed(SEED)
@@ -43,10 +53,10 @@ DATA_PATH = args.assets_dir / 'wikitext-103-raw-v1'
 CHUNK_SIZE = 100
 MAX_LEN = CHUNK_SIZE + 1
 HORIZON = CHUNK_SIZE
-N_TRAIN_DOCS = 64 if args.smoke else args.train_docs
+N_TRAIN_DOCS = (max(256, args.effective_batch) if args.smoke_full_batch else 64) if args.smoke else args.train_docs
 N_VALID = 16 if args.smoke else 128
-BATCH_SIZE = 8 if args.smoke else args.effective_batch
-MICROBATCH = 2 if args.smoke else args.microbatch
+BATCH_SIZE = 8 if args.smoke and not args.smoke_full_batch else args.effective_batch
+MICROBATCH = 2 if args.smoke and not args.smoke_full_batch else args.microbatch
 assert 0 < MICROBATCH <= BATCH_SIZE and BATCH_SIZE % MICROBATCH == 0
 S = 0.8
 NOISE_SCHEDULE = (0.5,) if args.smoke else (0.5, 0.6, 0.7) + (0.8,) * 3
@@ -54,7 +64,7 @@ STAGE1_LR = 1e-5
 # Preserve the actual notebook code: both the input embeddings and LM head are frozen.
 FREEZE_EMBEDDINGS = not args.unfreeze_embeddings
 RUN_SUFFIX = '_frozen_emb' if FREEZE_EMBEDDINGS else ''
-CHECKPOINT_DIR = args.output_dir / ('smoke' if args.smoke else 'full') / ('frozen' if FREEZE_EMBEDDINGS else 'unfrozen')
+CHECKPOINT_DIR = args.output_dir / ('smoke_full_batch' if args.smoke_full_batch else 'smoke' if args.smoke else 'full') / ('frozen' if FREEZE_EMBEDDINGS else 'unfrozen')
 CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 STAGE1_BEST_PATH = CHECKPOINT_DIR / f'stage1_best_10token{RUN_SUFFIX}.pt'
 STAGE1_LATEST_PATH = CHECKPOINT_DIR / 'stage1_latest.pt'
@@ -63,9 +73,40 @@ FORCE_RETRAIN_STAGE1 = args.force_retrain_stage1
 RUN_STAGE2 = args.stage in ('both', 'stage2')
 if not MODEL_PATH.is_dir() or not DATA_PATH.is_dir():
     raise FileNotFoundError('Missing offline assets; run bash setup.sh on a login node first.')
+def duration(seconds):
+    return time.strftime('%H:%M:%S', time.gmtime(max(0, seconds))) if seconds < 86400 else f'{seconds / 3600:.1f}h'
+
+
+def gpu_metrics():
+    gib = 1024 ** 3
+    return {'allocated_gib': torch.cuda.memory_allocated() / gib,
+            'reserved_gib': torch.cuda.memory_reserved() / gib,
+            'peak_allocated_gib': torch.cuda.max_memory_allocated() / gib,
+            'peak_reserved_gib': torch.cuda.max_memory_reserved() / gib}
+
+
+def gpu_text(metrics):
+    return (f"VRAM alloc/reserved={metrics['allocated_gib']:.2f}/{metrics['reserved_gib']:.2f} GiB | "
+            f"peak alloc/reserved={metrics['peak_allocated_gib']:.2f}/{metrics['peak_reserved_gib']:.2f} GiB")
+
+
+def append_metrics(name, row):
+    path = CHECKPOINT_DIR / name
+    new = not path.exists() or path.stat().st_size == 0
+    with path.open('a', newline='') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(row))
+        if new:
+            writer.writeheader()
+        writer.writerow(row)
+
+
 print('GPU:', torch.cuda.get_device_name(0), '| AMP:', AMP_DTYPE)
-print('Effective batch:', BATCH_SIZE, '| microbatch:', MICROBATCH)
+print('GPU capacity:', round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2), 'GiB')
+print('PyTorch:', torch.__version__, '| CUDA:', torch.version.cuda, '| SLURM job:', os.getenv('SLURM_JOB_ID', 'local'))
+print('Effective batch:', BATCH_SIZE, '| microbatch:', MICROBATCH, '| accumulation:', BATCH_SIZE // MICROBATCH)
 print('Output:', CHECKPOINT_DIR.resolve())
+print(f'Filesystem free space (not user quota): {shutil.disk_usage(CHECKPOINT_DIR).free / 1024**3:.1f} GiB')
+print('Stage selection:', args.stage, '| smoke:', args.smoke, '| log interval:', args.log_every)
 
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
@@ -247,13 +288,7 @@ def save_stage1(epoch, val_loss, val_acc, history, initial_metrics):
         'history': list(history),
         'initial_metrics': dict(initial_metrics),
     }
-    temp_path = STAGE1_BEST_PATH.with_suffix(STAGE1_BEST_PATH.suffix + '.tmp')
-    try:
-        torch.save(payload, temp_path)
-        os.replace(temp_path, STAGE1_BEST_PATH)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
+    atomic_save(payload, STAGE1_BEST_PATH)
     print(f'SAVED best Stage 1: epoch {epoch}, val_loss {val_loss:.4f}, '
           f'acc {val_acc:.2%} -> {STAGE1_BEST_PATH.resolve()}')
 
@@ -290,9 +325,15 @@ def restore_stage1():
 # Stage 1: resume from the last completed epoch or restore the final best weights.
 def atomic_save(payload, path):
     temp = path.with_suffix(path.suffix + '.tmp')
+    started = time.monotonic()
+    print(f'[checkpoint] Saving {path.resolve()} ...', flush=True)
     try:
         torch.save(payload, temp)
         os.replace(temp, path)
+        print(f'[checkpoint] Saved {path.stat().st_size / 1024**3:.2f} GiB in {duration(time.monotonic() - started)}', flush=True)
+    except Exception:
+        print(f'[checkpoint] Write failed at {path.resolve()}; check quota, free space and filesystem permissions.', flush=True)
+        raise
     finally:
         temp.unlink(missing_ok=True)
 
@@ -312,6 +353,7 @@ if args.stage == 'stage2':
         stage1_history = latest['history']
         del latest
 else:
+    print(f'\n=== STAGE 1: noisy next-token CE | {len(NOISE_SCHEDULE)} epochs | {len(train_loader)} updates/epoch | lr={STAGE1_LR:g} ===')
     if FORCE_RETRAIN_STAGE1:
         STAGE1_LATEST_PATH.unlink(missing_ok=True)
         STAGE1_BEST_PATH.unlink(missing_ok=True)
@@ -351,11 +393,17 @@ else:
         noise = NOISE_SCHEDULE[epoch - 1]
         model.train()
         train_total = 0.0
+        epoch_start = time.monotonic()
+        total_tokens = 0
+        torch.cuda.reset_peak_memory_stats()
+        print(f'[stage1] Starting epoch {epoch}/{len(NOISE_SCHEDULE)} | noise={noise:.2f}')
         for batch_idx, (batch_ids, batch_labels) in enumerate(train_loader, 1):
             optimizer.zero_grad(set_to_none=True)
             # Exact token-weighted CE across microbatches; one optimizer step per effective batch.
             n_tokens = (batch_labels[:, 1:] != -100).sum().item()
             batch_loss = 0.0
+            log_step = batch_idx == 1 or batch_idx % args.log_every == 0 or batch_idx == len(train_loader)
+            batch_correct = batch_real = 0
             for ids, labels in zip(batch_ids.split(MICROBATCH), batch_labels.split(MICROBATCH)):
                 ids, labels = ids.to(DEVICE), labels.to(DEVICE)
                 with torch.autocast('cuda', dtype=AMP_DTYPE):
@@ -364,19 +412,47 @@ else:
                                            ignore_index=-100, reduction='sum') / max(n_tokens, 1)
                 scaler.scale(loss).backward()
                 batch_loss += loss.detach().item()
+                if log_step:
+                    with torch.no_grad():
+                        target = labels[:, 1:]
+                        real = (target != -100) & (target != EOS_ID)
+                        batch_correct += ((logits.detach().argmax(-1) == target) & real).sum().item()
+                        batch_real += real.sum().item()
                 del logits, loss
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(TRAINABLE_PARAMETERS, 0.5)
+            grad_norm = torch.nn.utils.clip_grad_norm_(TRAINABLE_PARAMETERS, 0.5)
             scaler.step(optimizer)
             scaler.update()
             train_total += batch_loss
-            if batch_idx == 1 or batch_idx % 50 == 0:
-                print(f'Stage 1 epoch {epoch} batch {batch_idx}/{len(train_loader)} CE {batch_loss:.4f}')
+            total_tokens += n_tokens
+            if log_step:
+                torch.cuda.synchronize()
+                elapsed = time.monotonic() - epoch_start
+                rate = total_tokens / max(elapsed, 1e-6)
+                eta = elapsed / batch_idx * (len(train_loader) - batch_idx)
+                gpu = gpu_metrics()
+                acc = batch_correct / max(batch_real, 1)
+                grad = grad_norm.item()
+                row = {'job_id': os.getenv('SLURM_JOB_ID', 'local'), 'epoch': epoch,
+                       'update': batch_idx, 'noise': noise, 'ce': batch_loss,
+                       'mean_update_ce': train_total / batch_idx, 'batch_real_token_accuracy': acc,
+                       'grad_norm_before_clip': grad, 'lr': optimizer.param_groups[0]['lr'],
+                       'target_tokens_per_second': rate, 'elapsed_s': elapsed, **gpu}
+                append_metrics('stage1_updates.csv', row)
+                print(f'[stage1] epoch {epoch}/{len(NOISE_SCHEDULE)} | update {batch_idx}/{len(train_loader)} '
+                      f'({batch_idx / len(train_loader):.1%}) | noise={noise:.2f} | CE={batch_loss:.4f} '
+                      f'| mean CE={train_total / batch_idx:.4f} | batch acc={acc:.2%} '
+                      f'| grad={grad:.3f} | lr={row["lr"]:.1e} | {rate:,.0f} target tok/s '
+                      f'| {gpu_text(gpu)} | epoch ETA={duration(eta)}', flush=True)
+        print(f'[stage1] Epoch training done in {duration(time.monotonic() - epoch_start)}; validating at noise={S:.2f} ...')
         val_loss, val_acc = eval_stage1(noise_level=S)
         row = {'epoch': epoch, 'noise_level': noise, 'train_loss': train_total / len(train_loader),
                'val_loss': val_loss, 'val_acc': val_acc}
         stage1_history.append(row)
-        print(f'Stage 1 epoch {epoch}: CE {row["train_loss"]:.4f} | validation CE {val_loss:.4f}, acc {val_acc:.2%}')
+        row.update({'val_perplexity': math.exp(min(val_loss, 700)), 'elapsed_s': time.monotonic() - epoch_start, **gpu_metrics()})
+        print(f'[stage1] Epoch {epoch}/{len(NOISE_SCHEDULE)} complete | train CE={row["train_loss"]:.4f} '
+              f'| val CE={val_loss:.4f} | noisy val PPL={row["val_perplexity"]:.2f} | val acc={val_acc:.2%} '
+              f'| {gpu_text(row)} | elapsed={duration(row["elapsed_s"])}', flush=True)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             save_stage1(epoch, val_loss, val_acc, stage1_history, initial_metrics)
@@ -453,7 +529,7 @@ for i, ids in enumerate(stage1_samples, 1):
 SOL_STEPS = 2 if args.smoke else args.sol_steps
 SOL_BATCH = 4 if args.smoke else args.sol_batch
 SOL_LR = 1e-6
-SOL_PRINT_EVERY = 25
+SOL_PRINT_EVERY = args.log_every
 SOL_L_XI = 128          # First-level random directions
 SOL_L_G = 64            # Second-level GP draws
 SOL_M = 64              # Quantile bins
@@ -562,6 +638,10 @@ if RUN_STAGE2:
     optimizer = torch.optim.AdamW(backbone_params, lr=SOL_LR, weight_decay=0.01)
     scaler = torch.amp.GradScaler('cuda', enabled=AMP_SCALER_ENABLED)
     sol_history = []
+    print(f'\n=== STAGE 2: SOL feature priming | {SOL_STEPS} steps | batch={SOL_BATCH} | lr={SOL_LR:g} ===')
+    print(f'[stage2] directions={SOL_L_XI} | GP draws={SOL_L_G} | quantile bins={SOL_M} | GP length={SOL_GP_LENGTH}')
+    torch.cuda.reset_peak_memory_stats()
+    sol_start = time.monotonic()
 
     for step in range(1, SOL_STEPS + 1):
         model.train()
@@ -591,15 +671,25 @@ if RUN_STAGE2:
 
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(backbone_params, 1.0)
+        grad_norm = torch.nn.utils.clip_grad_norm_(backbone_params, 1.0)
         scaler.step(optimizer)
         scaler.update()
 
-        sol_history.append({'step': step, 'loss': loss.item(),
-                            'SOL_real': d_real.item(), 'SOL_self': d_self.item()})
-        if step == 1 or step % SOL_PRINT_EVERY == 0:
-            print(f'SOL {step:04d}/{SOL_STEPS}: real={d_real.item():.5f} | '
-                  f'self={d_self.item():.5f} | loss={loss.item():+.5f}')
+        row = {'step': step, 'loss': loss.item(), 'SOL_real': d_real.item(),
+               'SOL_self': d_self.item(), 'grad_norm_before_clip': grad_norm.item(),
+               'lr': optimizer.param_groups[0]['lr'], 'elapsed_s': time.monotonic() - sol_start,
+               **gpu_metrics()}
+        sol_history.append(row)
+        append_metrics('stage2_updates.csv', {'job_id': os.getenv('SLURM_JOB_ID', 'local'), **row})
+        if step == 1 or step % SOL_PRINT_EVERY == 0 or step == SOL_STEPS:
+            torch.cuda.synchronize()
+            elapsed = time.monotonic() - sol_start
+            rate = step / max(elapsed, 1e-6)
+            mean = sum(r['loss'] for r in sol_history[-SOL_PRINT_EVERY:]) / min(step, SOL_PRINT_EVERY)
+            print(f'[stage2] SOL {step:04d}/{SOL_STEPS} ({step / SOL_STEPS:.1%}) | real={row["SOL_real"]:.5f} '
+                  f'| self={row["SOL_self"]:.5f} | loss={row["loss"]:+.5f} | recent mean={mean:+.5f} '
+                  f'| grad={row["grad_norm_before_clip"]:.3f} | {rate:.2f} steps/s '
+                  f'| {gpu_text(row)} | ETA={duration((SOL_STEPS - step) / max(rate, 1e-6))}', flush=True)
 
     model.eval()
     payload = {
@@ -613,13 +703,7 @@ if RUN_STAGE2:
         'sol_config': {'L_XI': SOL_L_XI, 'L_G': SOL_L_G,
                        'M': SOL_M, 'gp_length': SOL_GP_LENGTH},
     }
-    temp_path = STAGE2_PATH.with_suffix(STAGE2_PATH.suffix + '.tmp')
-    try:
-        torch.save(payload, temp_path)
-        os.replace(temp_path, STAGE2_PATH)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
+    atomic_save(payload, STAGE2_PATH)
     print('Saved SOL Stage 2:', STAGE2_PATH.resolve())
 
     history_df = pd.DataFrame(sol_history).set_index('step')
@@ -641,4 +725,6 @@ if RUN_STAGE2:
     torch.cuda.empty_cache()
 else:
     print('SOL Stage 2 skipped (RUN_STAGE2=False).')
+
+print(f'=== RUN COMPLETE | results: {CHECKPOINT_DIR.resolve()} ===', flush=True)
 

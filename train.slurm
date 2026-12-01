@@ -15,5 +15,7 @@ source env.sh
 source .venv/bin/activate
 export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR="${JOBSCRATCH:-${TMPDIR:-/tmp}}"
+echo "Job ${SLURM_JOB_ID:-unknown} | node $(hostname) | start $(date -Is)"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 # Avoid concurrent jobs writing the same checkpoint directory.
 srun python -u train.py "$@"

@@ -7,10 +7,10 @@ Converted from `OnePassInitial_SOL_clean(3).ipynb`. Single H100 GPU, no Jupyter 
 From your local computer, using your existing SSH alias:
 
 ```bash
-scp onepass_jeanzay_h100.zip jeanzay:~/
+scp onepass_jeanzay_h100_v2.zip jeanzay:~/
 ssh jeanzay
 cd "$WORK"
-unzip ~/onepass_jeanzay_h100.zip
+unzip ~/onepass_jeanzay_h100_v2.zip
 cd onepass_jeanzay
 bash setup.sh
 ```
@@ -71,10 +71,10 @@ sacct -j JOBID --format=JobID,State,Elapsed,ExitCode
 
 Full defaults match the executable notebook: Qwen3-0.6B-Base, WikiText-103 raw, 50,000 training passages, 128 validation chunks, 100-token horizon, six noise epochs (0.5, 0.6, 0.7, 0.8, 0.8, 0.8), Stage 1 LR 1e-5, SOL 500 steps, batch 16 and LR 1e-6. EPS_STD=1. The SOL projections, objective and real encoder are preserved.
 
-The original batch size of 256 is preserved as the **effective** training batch, split into 16-example microbatches. Gradients are token-weighted over the entire effective batch and clipped once per optimizer update. Validation also uses microbatches. RNG consumption and floating point order can differ from the notebook; results are not promised to be bit-identical. If CUDA OOM occurs, use a smaller microbatch and a new output directory:
+The original batch size of 256 is preserved as the **effective** training batch, split into 64-example microbatches (four microbatches per optimizer update). Gradients are token-weighted over the entire effective batch and clipped once per optimizer update. Validation also uses microbatches. RNG consumption and floating point order can differ from the notebook; results are not promised to be bit-identical. If CUDA OOM occurs, use a smaller microbatch and a new output directory:
 
 ```bash
-bash submit.sh --microbatch 8 --output-dir runs_mb8
+bash submit.sh --microbatch 32 --output-dir "$WORK/SOLFM_runs_mb32"
 ```
 
 The notebook's executable code freezes **both** embeddings and LM head, but its markdown and restore assertion say the head is trainable. This port preserves executable behavior and fixes the inconsistent assertion. To use the notebook's unfrozen mode:
@@ -108,3 +108,23 @@ Python syntax and shell syntax checked locally; no Jean Zay GPU execution was av
 - IDRIS H100 example: https://github.com/idriscnrs/tutorials_jean-zay_picotron
 - Jean Zay Slurm documentation: https://jean-zay-doc.readthedocs.io/en/latest/tips/slurm/
 - Hugging Face offline setup: https://huggingface.co/docs/transformers/main/installation
+
+## 7. H100 batch sizing and live metrics (v2)
+
+Full Stage 1 defaults to microbatch 64 and effective batch 256. The original smoke test uses microbatch 2 and does not measure full-training VRAM. To test the full batch on a small dataset (at least 256 passages, one epoch), use:
+
+```bash
+bash submit.sh --smoke --smoke-full-batch --microbatch 64 --log-every 1 --output-dir "$WORK/SOLFM_runs_mb64"
+```
+
+This test uses the full Stage 1 batch settings but only two SOL updates with SOL batch 4. It does not establish full Stage 2 memory consumption. If it succeeds, run full training:
+
+```bash
+bash submit.sh --microbatch 64 --output-dir "$WORK/SOLFM_runs_mb64"
+```
+
+If it runs out of GPU memory, test microbatch 32 with a separate output directory. Changing microbatch size changes checkpoint configuration, so do not reuse an old output directory with incompatible settings. For old Stage 1 checkpoints created with microbatch 16, explicitly pass `--microbatch 16` and use the original output directory. Use `$WORK` for checkpoints to avoid HOME quota failures. Checkpoint writes report their destination, size and duration.
+
+Stage 1 logs the current CE, mean optimizer-update CE, current batch real-token accuracy (excluding padding and EOS), pre-clipping gradient norm, learning rate, cumulative target tokens/s, allocated and reserved PyTorch VRAM, per-epoch peaks and training-only epoch ETA. Validation prints CE, noisy-input perplexity and real-token accuracy. Stage 2 logs SOL_real, SOL_self, their difference, recent mean loss, gradient norm, steps/s, VRAM and ETA. It does not optimize CE. The SOL batch remains 16 in full training: increasing it changes the empirical SOL objective. Per-step/interval CSV files (`stage1_updates.csv`, `stage2_updates.csv`) are flushed as training progresses; repeated attempts append rows, identifiable by SLURM job ID. Existing epoch/final CSV and plots remain available. Use `--log-every 1` for every update or the default 10 for lower overhead. ETA is an estimate based on observed training speed and excludes later validation/checkpoint overhead. VRAM is PyTorch allocator memory, not total device usage from nvidia-smi.
+
+Update an existing Git checkout by replacing `train.py`, `train.slurm` and `README.md`; no new dependencies or setup are required. Commit and push those files, then pull on Jean Zay. GPU memory at microbatch 64 has not been measured on the cluster, and numerical results can differ with changed microbatch size.
