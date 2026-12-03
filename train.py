@@ -229,7 +229,7 @@ print('Input and output weights tied:',
       == model.get_output_embeddings().weight.data_ptr())
 print('Trainable parameters:', sum(p.numel() for p in TRAINABLE_PARAMETERS))
 
-EPS_STD = 1 #model.get_input_embeddings().weight.detach().float().std().item() / torch.sqrt(torch.tensor(3.0))
+EPS_STD = model.get_input_embeddings().weight.detach().float().std().item() / torch.sqrt(torch.tensor(3.0))
 
 
 def gaussian_input_logits(batch_size):
