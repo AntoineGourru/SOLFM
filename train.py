@@ -85,7 +85,7 @@ MICROBATCH = 2 if args.smoke and not args.smoke_full_batch else args.microbatch
 assert 0 < MICROBATCH <= BATCH_SIZE and BATCH_SIZE % MICROBATCH == 0
 S = args.val_noise
 NOISE_SCHEDULE = tuple(args.noise_schedule[:1] if args.smoke else args.noise_schedule)
-STAGE1_LR = 1e-6
+STAGE1_LR = 5e-5
 # Preserve the actual notebook code: both the input embeddings and LM head are frozen.
 FREEZE_EMBEDDINGS = not args.unfreeze_embeddings
 RUN_SUFFIX = '_frozen_emb' if FREEZE_EMBEDDINGS else ''
