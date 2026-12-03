@@ -1,5 +1,6 @@
 # Adapted from OnePassInitial_SOL_clean(3).ipynb; see README for changes.
 import argparse
+import hashlib
 import csv
 import math
 import shutil
@@ -20,22 +21,24 @@ from datasets import load_from_disk
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
 parser = argparse.ArgumentParser(description="One-pass Qwen3 training / SOL priming")
-parser.add_argument("--diagnose-only", action="store_true", help="Compare pretrained and saved Stage 1 predictions at several noise levels; no training or checkpoint writes")
 parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="both")
 parser.add_argument("--noise-schedule", type=float, nargs="+",
-                    default=[0.01, 0.02, 0.03, 0.05, 0.075, 0.10],
-                    help="Stage 1 noise per epoch; number of values sets number of epochs")
-parser.add_argument("--val-noise", type=float, default=0.10,
-                    help="Fixed validation noise for best checkpoint selection (default: 0.10)")
-parser.add_argument("--diagnostic-noise-levels", type=float, nargs="+",
-                    default=[0.0, 0.03, 0.05, 0.1, 0.5, 0.8, 1.0],
-                    help="Noise levels for real-token diagnostics before training and after each epoch")
+                    default=[0.5, 0.6, 0.7, 0.8, 0.8, 0.8],
+                    help="Stage 1 upper noise bound per epoch (or exact level in fixed mode); number of values sets epochs")
+parser.add_argument("--noise-mode", choices=["uniform", "fixed"], default="uniform",
+                    help="Uniform per-sequence curriculum or fixed noise per epoch")
+parser.add_argument("--noise-min", type=float, default=0.2,
+                    help="Lower bound of uniform curriculum (default: 0.2)")
+parser.add_argument("--val-noise", type=float, default=0.8,
+                    help="Fixed validation noise for best checkpoint selection (default: 0.8)")
+parser.add_argument("--print-examples", type=int, default=3,
+                    help="Number of text examples printed per evaluation (0 disables printing; max 8)")
 parser.add_argument("--smoke", action="store_true", help="Small test in a separate output directory")
 parser.add_argument("--microbatch", type=int, default=64)
 parser.add_argument("--chunk-size", type=int, default=100,
                     help="Token chunk size for Stage 1 and SOL generation horizon (default: 100)")
 parser.add_argument("--smoke-full-batch", action="store_true", help="Use full Stage 1 batch settings on a small dataset (requires --smoke)")
-parser.add_argument("--log-every", type=int, default=10, help="Log every N Stage 1 optimizer updates and SOL steps")
+parser.add_argument("--log-every", type=int, default=50, help="Log every N Stage 1 optimizer updates and SOL steps")
 parser.add_argument("--effective-batch", type=int, default=256)
 parser.add_argument("--train-docs", type=int, default=50000)
 parser.add_argument("--sol-steps", type=int, default=500)
@@ -47,11 +50,15 @@ parser.add_argument("--assets-dir", type=Path, default=Path("assets"))
 args = parser.parse_args()
 for option, values in (("--noise-schedule", args.noise_schedule),
                        ("--val-noise", [args.val_noise]),
-                       ("--diagnostic-noise-levels", args.diagnostic_noise_levels)):
+                       ("--noise-min", [args.noise_min])):
     if any(not math.isfinite(x) or not 0 <= x <= 1 for x in values):
         parser.error(f"{option}: all noise levels must be finite and in [0, 1]")
+if args.noise_mode == "uniform" and any(t < args.noise_min for t in args.noise_schedule):
+    parser.error("--noise-schedule values must be >= --noise-min in uniform mode")
 if args.chunk_size < 1:
     parser.error("--chunk-size must be positive")
+if not 0 <= args.print_examples <= 8:
+    parser.error("--print-examples must be between 0 and 8")
 if args.log_every < 1:
     parser.error("--log-every must be positive")
 if args.smoke_full_batch and not args.smoke:
@@ -78,7 +85,6 @@ MICROBATCH = 2 if args.smoke and not args.smoke_full_batch else args.microbatch
 assert 0 < MICROBATCH <= BATCH_SIZE and BATCH_SIZE % MICROBATCH == 0
 S = args.val_noise
 NOISE_SCHEDULE = tuple(args.noise_schedule[:1] if args.smoke else args.noise_schedule)
-DIAGNOSTIC_NOISE_LEVELS = tuple(dict.fromkeys(args.diagnostic_noise_levels))
 STAGE1_LR = 1e-5
 # Preserve the actual notebook code: both the input embeddings and LM head are frozen.
 FREEZE_EMBEDDINGS = not args.unfreeze_embeddings
@@ -106,11 +112,6 @@ def gpu_metrics():
             'peak_reserved_gib': torch.cuda.max_memory_reserved() / gib}
 
 
-def gpu_text(metrics):
-    return (f"VRAM alloc/reserved={metrics['allocated_gib']:.2f}/{metrics['reserved_gib']:.2f} GiB | "
-            f"peak alloc/reserved={metrics['peak_allocated_gib']:.2f}/{metrics['peak_reserved_gib']:.2f} GiB")
-
-
 def append_metrics(name, row):
     path = CHECKPOINT_DIR / name
     new = not path.exists() or path.stat().st_size == 0
@@ -129,9 +130,10 @@ print('Effective batch:', BATCH_SIZE, '| microbatch:', MICROBATCH, '| accumulati
 print('Output:', CHECKPOINT_DIR.resolve())
 print(f'Filesystem free space (not user quota): {shutil.disk_usage(CHECKPOINT_DIR).free / 1024**3:.1f} GiB')
 print('Stage selection:', args.stage, '| smoke:', args.smoke, '| log interval:', args.log_every)
-print('Stage 1 noise schedule:', list(NOISE_SCHEDULE))
+print('Code:', Path(__file__).resolve(), '| SHA256:', hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12], flush=True)
+print('Stage 1 noise mode:', args.noise_mode, '| schedule:', list(NOISE_SCHEDULE),
+      '| min:', args.noise_min if args.noise_mode == 'uniform' else 'n/a')
 print('Fixed checkpoint validation noise:', S)
-print('Diagnostic noise levels:', list(DIAGNOSTIC_NOISE_LEVELS))
 
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
@@ -229,19 +231,49 @@ print('Input and output weights tied:',
       == model.get_output_embeddings().weight.data_ptr())
 print('Trainable parameters:', sum(p.numel() for p in TRAINABLE_PARAMETERS))
 
-EPS_STD = model.get_input_embeddings().weight.detach().float().std().item() / torch.sqrt(torch.tensor(3.0))
+# Match the scalar standard deviation of the pretrained input embedding table.
+# Keep this scale fixed for noisy CE, one-pass generation, and SOL, even if
+# embeddings are unfrozen. This is a zero-mean isotropic Gaussian, not a fit
+# to the full empirical embedding distribution.
+EPS_STD = model.get_input_embeddings().weight.detach().float().std().item()
+if not math.isfinite(EPS_STD) or EPS_STD <= 0:
+    raise ValueError(f'Invalid pretrained embedding standard deviation: {EPS_STD}')
+
+
+def sample_gaussian(shape, *, device, dtype):
+    """Shared, fixed pretrained embedding-scale Gaussian for both stages."""
+    return torch.randn(shape, device=device, dtype=dtype) * EPS_STD
+
+
+def sample_noise_levels(batch_size, upper, lower, mode):
+    """One independent scalar t per sequence, shared across its token positions."""
+    if mode == 'fixed':
+        return torch.full((batch_size,), upper, dtype=torch.float32)
+    return lower + (upper - lower) * torch.rand(batch_size, dtype=torch.float32)
+
+
+def corrupt_embeddings(inputs, noise_level):
+    t = torch.as_tensor(noise_level, device=inputs.device, dtype=inputs.dtype)
+    if t.ndim == 1:
+        if t.numel() != inputs.shape[0]:
+            raise ValueError('Expected one noise level per sequence.')
+        t = t[:, None, None]
+    elif t.ndim != 0:
+        raise ValueError('Expected a scalar or a vector of noise levels.')
+    eps = sample_gaussian(inputs.shape, device=inputs.device, dtype=inputs.dtype)
+    return (1.0 - t) * inputs + t * eps
 
 
 def gaussian_input_logits(batch_size):
     table = model.get_input_embeddings().weight
-    noise = torch.randn(batch_size, HORIZON, table.shape[1],
-                        device=table.device, dtype=table.dtype) * EPS_STD
+    noise = sample_gaussian((batch_size, HORIZON, table.shape[1]),
+                            device=table.device, dtype=table.dtype)
     return model(inputs_embeds=noise, use_cache=False).logits[..., :VALID_VOCAB]
 
 
 def predict_noisy(ids, noise_level=S):
     inputs = model.get_input_embeddings()(ids[:, :-1])
-    noisy = (1.0 - noise_level) * inputs + noise_level * (torch.randn_like(inputs) * EPS_STD)
+    noisy = corrupt_embeddings(inputs, noise_level)
     return model(inputs_embeds=noisy, use_cache=False).logits
 
 
@@ -277,7 +309,7 @@ def one_pass_samples(n=8, seed=777):
 
 
 print('Generator parameters:', sum(p.numel() for p in model.parameters()))
-print('Gaussian embedding noise std:', EPS_STD)
+print(f'Gaussian embedding noise std (EPS_STD): {EPS_STD:.9g} | source: pretrained input embeddings | shared by CE and SOL', flush=True)
 
 
 def _checkpoint_config():
@@ -290,6 +322,10 @@ def _checkpoint_config():
         'n_valid': N_VALID,
         'validation_noise': S,
         'noise_schedule': tuple(NOISE_SCHEDULE),
+        'noise_mode': args.noise_mode,
+        'noise_min': args.noise_min if args.noise_mode == 'uniform' else None,
+        'noise_scale': 'pretrained_embedding_std',
+        'eps_std': float(EPS_STD),
         'effective_batch': BATCH_SIZE,
         'microbatch': MICROBATCH,
         'stage1_lr': STAGE1_LR,
@@ -318,8 +354,7 @@ def save_stage1(epoch, val_loss, val_acc, history, initial_metrics):
           f'acc {val_acc:.2%} -> {STAGE1_BEST_PATH.resolve()}')
 
 
-def restore_stage1():
-    global EPS_STD
+def restore_stage1(*, verbose=True):
     if not STAGE1_BEST_PATH.is_file():
         raise FileNotFoundError(
             f'Missing Stage 1 checkpoint: {STAGE1_BEST_PATH.resolve()}\n'
@@ -330,7 +365,7 @@ def restore_stage1():
     if checkpoint.get('stage') != 'stage1' or checkpoint.get('version') != 1:
         raise ValueError('Unrecognized Stage 1 checkpoint format. Use a checkpoint saved by this notebook.')
     if checkpoint.get('config') != _checkpoint_config():
-        raise ValueError('Checkpoint config differs from this notebook. Check model, data, or noise schedule.')
+        raise ValueError('Checkpoint configuration differs (model, data, batch, noise schedule or scale). Use a new --output-dir for a new experiment.')
 
     model.load_state_dict(checkpoint['model'], strict=True)
     # Loading weights never changes requires_grad, but verify the invariant.
@@ -339,11 +374,13 @@ def restore_stage1():
         assert not model.get_output_embeddings().weight.requires_grad
         assert (model.get_input_embeddings().weight.data_ptr()
                 != model.get_output_embeddings().weight.data_ptr())
-    EPS_STD = float(checkpoint['eps_std'])
+    if not math.isclose(float(checkpoint['eps_std']), EPS_STD, rel_tol=1e-6):
+        raise ValueError('Checkpoint noise scale differs from the pretrained embedding scale.')
     model.eval()
-    print(f"RESTORED Stage 1: epoch {checkpoint['epoch']} | "
-          f"saved val_loss {checkpoint['val_loss']:.4f} | "
-          f"saved acc {checkpoint['val_acc']:.2%}")
+    if verbose:
+        print(f"RESTORED Stage 1: epoch {checkpoint['epoch']} | "
+              f"saved val_loss {checkpoint['val_loss']:.4f} | "
+              f"saved acc {checkpoint['val_acc']:.2%}")
     return checkpoint
 
 
@@ -365,81 +402,6 @@ def atomic_save(payload, path):
 
 def save_history(rows, name):
     pd.DataFrame(rows).to_csv(CHECKPOINT_DIR / name, index=False)
-
-
-@torch.no_grad()
-def diagnose_predictions(label, epoch=None):
-    """Use identical Gaussian draws at each noise level and for both models."""
-    model.eval()
-    diagnostic_batch = min(8, MICROBATCH)
-    loader = DataLoader(valid_data, batch_size=diagnostic_batch, shuffle=False)
-    print(f'\n=== DIAGNOSTIC {label} | real non-EOS tokens only | batch={diagnostic_batch} ===')
-    table = model.get_input_embeddings().weight.detach().float()
-    print(f'Embedding std={table.std().item():.6f} | EPS_STD={EPS_STD:g}')
-    del table
-    for noise in DIAGNOSTIC_NOISE_LEVELS:
-        n = correct = top5 = 0
-        loss_sum = confidence = 0.0
-        pred_counts = torch.zeros(model.config.vocab_size, dtype=torch.long)
-        target_counts = torch.zeros_like(pred_counts)
-        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
-            torch.manual_seed(123)
-            for ids, labels in loader:
-                ids, labels = ids.to(DEVICE), labels.to(DEVICE)
-                with torch.autocast('cuda', dtype=AMP_DTYPE):
-                    logits = predict_noisy(ids, noise_level=noise)
-                target = labels[:, 1:]
-                real = (target != -100) & (target != EOS_ID)
-                y = target[real]
-                if not y.numel():
-                    continue
-                z = logits[real].float()
-                values, indices = z.topk(5, dim=-1)
-                pred = indices[:, 0]
-                lse = z.logsumexp(dim=-1)
-                loss_sum += (lse - z.gather(1, y[:, None]).squeeze(1)).sum().item()
-                confidence += (values[:, 0] - lse).exp().sum().item()
-                n += y.numel()
-                correct += (pred == y).sum().item()
-                top5 += (indices == y[:, None]).any(-1).sum().item()
-                pred_counts += torch.bincount(pred.cpu(), minlength=pred_counts.numel())
-                target_counts += torch.bincount(y.cpu(), minlength=target_counts.numel())
-                del logits, z, values, indices, lse
-        def frequent(counts):
-            vals, idx = counts.topk(5)
-            return ', '.join(f'{tokenizer.decode([i])!r}: {v/max(n, 1):.1%}'
-                             for i, v in zip(idx.tolist(), vals.tolist()) if v)
-        print(f'[diagnostic {label}] noise={noise:.3g} | CE_real={loss_sum/max(n,1):.4f} '
-              f'| acc={correct/max(n,1):.2%} | top5={top5/max(n,1):.2%} '
-              f'| mean p_max={confidence/max(n,1):.2%} | n={n}')
-        print('  Predicted top tokens:', frequent(pred_counts))
-        print('  Target top tokens:   ', frequent(target_counts))
-        if epoch is not None:
-            # Diagnostic CE excludes EOS, unlike the checkpoint-selection CE.
-            mode_count, mode_id = pred_counts.max(dim=0)
-            append_metrics('stage1_noise_diagnostics.csv', {
-                'job_id': os.getenv('SLURM_JOB_ID', 'local'),
-                'epoch': epoch, 'label': label, 'noise': noise,
-                'ce_real': loss_sum / max(n, 1), 'accuracy': correct / max(n, 1),
-                'top5_accuracy': top5 / max(n, 1), 'mean_p_max': confidence / max(n, 1),
-                'n_real_tokens': n, 'mode_token_id': mode_id.item(),
-                'mode_token': repr(tokenizer.decode([mode_id.item()])),
-                'mode_fraction': mode_count.item() / max(n, 1),
-                'predicted_top_tokens': frequent(pred_counts),
-                'target_top_tokens': frequent(target_counts),
-            })
-    torch.cuda.empty_cache()
-
-
-if args.diagnose_only:
-    if not STAGE1_BEST_PATH.is_file():
-        raise FileNotFoundError(f'No Stage 1 checkpoint: {STAGE1_BEST_PATH}')
-    diagnose_predictions('pretrained')
-    checkpoint = restore_stage1()
-    print(f'Diagnosing checkpoint epoch {checkpoint["epoch"]}; saved noisy CE={checkpoint["val_loss"]:.4f}')
-    del checkpoint
-    diagnose_predictions('stage1')
-    raise SystemExit(0)
 
 
 if args.stage == 'stage2':
@@ -488,16 +450,18 @@ else:
         print(f'Initial pretrained at noise={S}: CE {initial_loss:.4f}, acc {initial_acc:.2%}')
         stage1_history = []
         best_val_loss = float('inf')
-        diagnose_predictions('pretrained', epoch=0)
 
     for epoch in range(start_epoch, len(NOISE_SCHEDULE) + 1):
         noise = NOISE_SCHEDULE[epoch - 1]
         model.train()
         train_total = 0.0
+        epoch_noise_sum = 0.0
+        epoch_sequence_count = 0
         epoch_start = time.monotonic()
         total_tokens = 0
         torch.cuda.reset_peak_memory_stats()
-        print(f'[stage1] Starting epoch {epoch}/{len(NOISE_SCHEDULE)} | noise={noise:.3g}')
+        lower = args.noise_min if args.noise_mode == 'uniform' else noise
+        print(f'[stage1] Starting epoch {epoch}/{len(NOISE_SCHEDULE)} | t=[{lower:.3g}, {noise:.3g}]')
         for batch_idx, (batch_ids, batch_labels) in enumerate(train_loader, 1):
             optimizer.zero_grad(set_to_none=True)
             # Exact token-weighted CE across microbatches; one optimizer step per effective batch.
@@ -505,10 +469,14 @@ else:
             batch_loss = 0.0
             log_step = batch_idx == 1 or batch_idx % args.log_every == 0 or batch_idx == len(train_loader)
             batch_correct = batch_real = 0
-            for ids, labels in zip(batch_ids.split(MICROBATCH), batch_labels.split(MICROBATCH)):
+            levels = sample_noise_levels(len(batch_ids), noise, lower, args.noise_mode)
+            batch_noise_mean = levels.mean().item()
+            epoch_noise_sum += levels.sum().item()
+            epoch_sequence_count += len(levels)
+            for ids, labels, micro_levels in zip(batch_ids.split(MICROBATCH), batch_labels.split(MICROBATCH), levels.split(MICROBATCH)):
                 ids, labels = ids.to(DEVICE), labels.to(DEVICE)
                 with torch.autocast('cuda', dtype=AMP_DTYPE):
-                    logits = predict_noisy(ids, noise_level=noise)
+                    logits = predict_noisy(ids, noise_level=micro_levels)
                     loss = F.cross_entropy(logits.flatten(0, 1).float(), labels[:, 1:].flatten(),
                                            ignore_index=-100, reduction='sum') / max(n_tokens, 1)
                 scaler.scale(loss).backward()
@@ -535,25 +503,25 @@ else:
                 acc = batch_correct / max(batch_real, 1)
                 grad = grad_norm.item()
                 row = {'job_id': os.getenv('SLURM_JOB_ID', 'local'), 'epoch': epoch,
-                       'update': batch_idx, 'noise': noise, 'ce': batch_loss,
+                       'update': batch_idx, 'noise': batch_noise_mean, 'noise_min': lower, 'noise_max': noise, 'ce': batch_loss,
                        'mean_update_ce': train_total / batch_idx, 'batch_real_token_accuracy': acc,
                        'grad_norm_before_clip': grad, 'lr': optimizer.param_groups[0]['lr'],
                        'target_tokens_per_second': rate, 'elapsed_s': elapsed, **gpu}
                 append_metrics('stage1_updates.csv', row)
-                print(f'[stage1] epoch {epoch}/{len(NOISE_SCHEDULE)} | update {batch_idx}/{len(train_loader)} '
-                      f'({batch_idx / len(train_loader):.1%}) | noise={noise:.3g} | CE={batch_loss:.4f} '
-                      f'| mean CE={train_total / batch_idx:.4f} | batch acc={acc:.2%} '
-                      f'| grad={grad:.3f} | lr={row["lr"]:.1e} | {rate:,.0f} target tok/s '
-                      f'| {gpu_text(gpu)} | epoch ETA={duration(eta)}', flush=True)
+                print(f'[stage1] {epoch}/{len(NOISE_SCHEDULE)} | {batch_idx}/{len(train_loader)} '
+                      f'| mean t={batch_noise_mean:.3f} | CE={batch_loss:.4f} | mean CE={train_total / batch_idx:.4f} '
+                      f'| acc={acc:.2%} | {rate:,.0f} tok/s | peak VRAM={gpu["peak_reserved_gib"]:.1f} GiB '
+                      f'| ETA={duration(eta)}', flush=True)
         print(f'[stage1] Epoch training done in {duration(time.monotonic() - epoch_start)}; validating at noise={S:.3g} ...')
         val_loss, val_acc = eval_stage1(noise_level=S)
-        row = {'epoch': epoch, 'noise_level': noise, 'train_loss': train_total / len(train_loader),
+        row = {'epoch': epoch, 'noise_level': epoch_noise_sum / max(epoch_sequence_count, 1),
+               'noise_min': lower, 'noise_max': noise, 'train_loss': train_total / len(train_loader),
                'val_loss': val_loss, 'val_acc': val_acc}
         stage1_history.append(row)
         row.update({'val_perplexity': math.exp(min(val_loss, 700)), 'elapsed_s': time.monotonic() - epoch_start, **gpu_metrics()})
         print(f'[stage1] Epoch {epoch}/{len(NOISE_SCHEDULE)} complete | train CE={row["train_loss"]:.4f} '
-              f'| val CE={val_loss:.4f} | noisy val PPL={row["val_perplexity"]:.2f} | val acc={val_acc:.2%} '
-              f'| {gpu_text(row)} | elapsed={duration(row["elapsed_s"])}', flush=True)
+              f'| val CE={val_loss:.4f} (s={S:.3g}) | val acc={val_acc:.2%} '
+              f'| peak VRAM={row["peak_reserved_gib"]:.1f} GiB | elapsed={duration(row["elapsed_s"])}', flush=True)
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             save_stage1(epoch, val_loss, val_acc, stage1_history, initial_metrics)
@@ -563,7 +531,6 @@ else:
                      'best_val_loss': best_val_loss, 'rng_cpu': torch.get_rng_state(),
                      'rng_cuda': torch.cuda.get_rng_state()}, STAGE1_LATEST_PATH)
         save_history(stage1_history, 'stage1_history.csv')
-        diagnose_predictions(f'stage1_epoch_{epoch}', epoch=epoch)
     del optimizer, scaler
     model.zero_grad(set_to_none=True)
     torch.cuda.empty_cache()
@@ -585,7 +552,7 @@ if stage1_history:
     save_history(stage1_history, 'stage1_history.csv')
 
 
-restore_stage1()  # Safe even after running Stage 2: always restores the disk checkpoint.
+restore_stage1(verbose=False)  # Safe even after running Stage 2: always restores the disk checkpoint.
 model.eval()
 
 N_EXAMPLES = 8
@@ -614,18 +581,28 @@ print(f'Global Stage 1 validation accuracy at noise {S}: {acc:.2%} ({correct}/{t
 if abs(acc - checkpoint['val_acc']) > 0.005:
     raise RuntimeError('Reconstruction and checkpoint validation accuracy disagree.')
 
+reconstruction_lines = []
 for i, (first_token, target, prediction) in enumerate(examples[:N_EXAMPLES], start=1):
     original = [first_token] + target.tolist()
     reconstructed = [first_token] + prediction.tolist()
     example_acc = (target == prediction).float().mean().item()
-    print(f'\nEXAMPLE {i} | next-token accuracy: {example_acc:.1%}')
-    print('Original:     ', tokenizer.decode(original, skip_special_tokens=True))
-    print('Reconstructed:', tokenizer.decode(reconstructed, skip_special_tokens=True))
+    text = (f'EXAMPLE {i} | next-token accuracy: {example_acc:.1%}\n'
+            f'Original:      {tokenizer.decode(original, skip_special_tokens=True)}\n'
+            f'Reconstructed: {tokenizer.decode(reconstructed, skip_special_tokens=True)}')
+    reconstruction_lines.append(text)
+    if i <= args.print_examples:
+        print('\n' + text)
+(CHECKPOINT_DIR / 'stage1_reconstructions.txt').write_text('\n\n'.join(reconstruction_lines) + '\n', encoding='utf-8')
 
-restore_stage1()
+restore_stage1(verbose=False)
 stage1_samples = one_pass_samples(n=8, seed=777)
+stage1_sample_lines = []
 for i, ids in enumerate(stage1_samples, 1):
-    print(f'{i:02d}: {tokenizer.decode(ids.tolist(), skip_special_tokens=True)}')
+    text = f'{i:02d}: {tokenizer.decode(ids.tolist(), skip_special_tokens=True)}'
+    stage1_sample_lines.append(text)
+    if i <= args.print_examples:
+        print(text)
+(CHECKPOINT_DIR / 'stage1_samples.txt').write_text('\n'.join(stage1_sample_lines) + '\n', encoding='utf-8')
 
 # Stage 2 settings
 SOL_STEPS = 2 if args.smoke else args.sol_steps
@@ -693,7 +670,7 @@ def sol_distance(sorted_a, sorted_b, dim):
 if RUN_STAGE2:
     import gc
 
-    restore_stage1()
+    restore_stage1(verbose=False)
     before_stage2 = one_pass_samples(n=8, seed=777)
 
     # Independent seed makes Stage 2 consistent across separate and combined submissions.
@@ -720,8 +697,8 @@ if RUN_STAGE2:
     def generated_hidden(batch_size):
         """Trainable contextual states from Gaussian input embeddings."""
         table = model.get_input_embeddings().weight
-        noise = torch.randn(batch_size, HORIZON, table.shape[-1],
-                            device=DEVICE, dtype=table.dtype) * EPS_STD
+        noise = sample_gaussian((batch_size, HORIZON, table.shape[-1]),
+                                device=table.device, dtype=table.dtype)
         with torch.autocast('cuda', dtype=AMP_DTYPE):
             hidden = model.model(inputs_embeds=noise, use_cache=False).last_hidden_state
         return hidden.float()
@@ -787,11 +764,10 @@ if RUN_STAGE2:
             torch.cuda.synchronize()
             elapsed = time.monotonic() - sol_start
             rate = step / max(elapsed, 1e-6)
-            mean = sum(r['loss'] for r in sol_history[-SOL_PRINT_EVERY:]) / min(step, SOL_PRINT_EVERY)
-            print(f'[stage2] SOL {step:04d}/{SOL_STEPS} ({step / SOL_STEPS:.1%}) | real={row["SOL_real"]:.5f} '
-                  f'| self={row["SOL_self"]:.5f} | loss={row["loss"]:+.5f} | recent mean={mean:+.5f} '
-                  f'| grad={row["grad_norm_before_clip"]:.3f} | {rate:.2f} steps/s '
-                  f'| {gpu_text(row)} | ETA={duration((SOL_STEPS - step) / max(rate, 1e-6))}', flush=True)
+            print(f'[stage2] {step:04d}/{SOL_STEPS} | real={row["SOL_real"]:.5f} '
+                  f'| self={row["SOL_self"]:.5f} | loss={row["loss"]:+.5f} '
+                  f'| {rate:.2f} steps/s | peak VRAM={row["peak_reserved_gib"]:.1f} GiB '
+                  f'| ETA={duration((SOL_STEPS - step) / max(rate, 1e-6))}', flush=True)
 
     model.eval()
     payload = {
@@ -800,6 +776,7 @@ if RUN_STAGE2:
         'model': {k: v.detach().cpu() for k, v in model.state_dict().items()},
         'history': sol_history,
         'stage1_source': str(STAGE1_BEST_PATH.resolve()),
+        'eps_std': float(EPS_STD),
         'freeze_embeddings': bool(FREEZE_EMBEDDINGS),
         'steps': SOL_STEPS,
         'chunk_size': CHUNK_SIZE,
@@ -820,10 +797,15 @@ if RUN_STAGE2:
     save_history(sol_history, 'stage2_history.csv')
 
     after_stage2 = one_pass_samples(n=8, seed=777)
+    comparison_lines = []
     for i, (before, after) in enumerate(zip(before_stage2, after_stage2), start=1):
-        print(f'\nExample {i}')
-        print('Stage 1:', tokenizer.decode(before.tolist(), skip_special_tokens=True))
-        print('Stage 2:', tokenizer.decode(after.tolist(), skip_special_tokens=True))
+        text = (f'Example {i}\n'
+                f'Stage 1: {tokenizer.decode(before.tolist(), skip_special_tokens=True)}\n'
+                f'Stage 2: {tokenizer.decode(after.tolist(), skip_special_tokens=True)}')
+        comparison_lines.append(text)
+        if i <= args.print_examples:
+            print('\n' + text)
+    (CHECKPOINT_DIR / 'stage2_comparison.txt').write_text('\n\n'.join(comparison_lines) + '\n', encoding='utf-8')
 
     del optimizer, scaler, real_encoder
     gc.collect()
