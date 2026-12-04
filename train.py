@@ -21,9 +21,9 @@ from datasets import load_from_disk
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
 parser = argparse.ArgumentParser(description="One-pass Qwen3 training / SOL priming")
-parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="both")
+parser.add_argument("--stage", choices=["both", "stage1", "stage2"], default="stage1")
 parser.add_argument("--noise-schedule", type=float, nargs="+",
-                    default=[0.5, 0.6, 0.7, 0.8, 0.8, 0.8],
+                    default=[0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.85, 0.85, 0.9, 0.9, 0.95, 0.95],
                     help="Stage 1 upper noise bound per epoch (or exact level in fixed mode); number of values sets epochs")
 parser.add_argument("--noise-mode", choices=["uniform", "fixed"], default="uniform",
                     help="Uniform per-sequence curriculum or fixed noise per epoch")
@@ -31,6 +31,17 @@ parser.add_argument("--noise-min", type=float, default=0.2,
                     help="Lower bound of uniform curriculum (default: 0.2)")
 parser.add_argument("--val-noise", type=float, default=0.8,
                     help="Fixed validation noise for best checkpoint selection (default: 0.8)")
+parser.add_argument("--noise-min-schedule", type=float, nargs="+", default=None,
+                    help="Optional per-epoch lower bounds, same length as --noise-schedule")
+parser.add_argument("--val-chunks", type=int, default=1024,
+                    help="Number of validation chunks from deterministically shuffled validation passages")
+parser.add_argument("--val-every", type=int, default=1000,
+                    help="Evaluate primary validation noise every N updates within each epoch; 0 disables intermediate validation")
+parser.add_argument("--extra-val-noise", type=float, nargs="*", default=[0.9, 0.95],
+                    help="Additional validation levels, evaluated only at epoch boundaries; no values disables")
+parser.add_argument("--stage1-lr", type=float, default=5e-5)
+parser.add_argument("--init-stage1", type=Path, default=None,
+                    help="Warm-start a new experiment from an existing Stage 1 best checkpoint (model weights only)")
 parser.add_argument("--print-examples", type=int, default=3,
                     help="Number of text examples printed per evaluation (0 disables printing; max 8)")
 parser.add_argument("--smoke", action="store_true", help="Small test in a separate output directory")
@@ -50,11 +61,27 @@ parser.add_argument("--assets-dir", type=Path, default=Path("assets"))
 args = parser.parse_args()
 for option, values in (("--noise-schedule", args.noise_schedule),
                        ("--val-noise", [args.val_noise]),
-                       ("--noise-min", [args.noise_min])):
+                       ("--noise-min", [args.noise_min]),
+                       ("--noise-min-schedule", args.noise_min_schedule or []),
+                       ("--extra-val-noise", args.extra_val_noise)):
     if any(not math.isfinite(x) or not 0 <= x <= 1 for x in values):
         parser.error(f"{option}: all noise levels must be finite and in [0, 1]")
-if args.noise_mode == "uniform" and any(t < args.noise_min for t in args.noise_schedule):
-    parser.error("--noise-schedule values must be >= --noise-min in uniform mode")
+if args.noise_min_schedule is not None and len(args.noise_min_schedule) != len(args.noise_schedule):
+    parser.error("--noise-min-schedule must have one value per epoch")
+if args.noise_mode == "fixed" and args.noise_min_schedule is not None:
+    parser.error("--noise-min-schedule requires uniform mode")
+LOWER_SCHEDULE = (args.noise_min_schedule or [args.noise_min] * len(args.noise_schedule)) if args.noise_mode == 'uniform' else args.noise_schedule
+if any(lo > hi for lo, hi in zip(LOWER_SCHEDULE, args.noise_schedule)):
+    parser.error("Lower noise bounds must not exceed upper bounds")
+if args.val_chunks < 1 or args.val_every < 0:
+    parser.error("--val-chunks must be positive and --val-every nonnegative")
+if not math.isfinite(args.stage1_lr) or args.stage1_lr <= 0:
+    parser.error("--stage1-lr must be positive and finite")
+if args.init_stage1 is not None and args.stage == 'stage2':
+    parser.error("--init-stage1 is for Stage 1 training, not Stage 2")
+if args.init_stage1 is not None and args.force_retrain_stage1:
+    parser.error("Use a new --output-dir for --init-stage1; do not combine it with --force-retrain-stage1")
+EXTRA_VAL_NOISE = tuple(dict.fromkeys(t for t in args.extra_val_noise if t != args.val_noise))
 if args.chunk_size < 1:
     parser.error("--chunk-size must be positive")
 if not 0 <= args.print_examples <= 8:
@@ -79,13 +106,14 @@ CHUNK_SIZE = args.chunk_size
 MAX_LEN = CHUNK_SIZE + 1
 HORIZON = CHUNK_SIZE
 N_TRAIN_DOCS = (max(256, args.effective_batch) if args.smoke_full_batch else 64) if args.smoke else args.train_docs
-N_VALID = 16 if args.smoke else 128
+N_VALID = 16 if args.smoke else args.val_chunks
 BATCH_SIZE = 8 if args.smoke and not args.smoke_full_batch else args.effective_batch
 MICROBATCH = 2 if args.smoke and not args.smoke_full_batch else args.microbatch
 assert 0 < MICROBATCH <= BATCH_SIZE and BATCH_SIZE % MICROBATCH == 0
 S = args.val_noise
 NOISE_SCHEDULE = tuple(args.noise_schedule[:1] if args.smoke else args.noise_schedule)
-STAGE1_LR = 5e-5
+LOWER_SCHEDULE = tuple(LOWER_SCHEDULE[:1] if args.smoke else LOWER_SCHEDULE)
+STAGE1_LR = args.stage1_lr
 # Preserve the actual notebook code: both the input embeddings and LM head are frozen.
 FREEZE_EMBEDDINGS = not args.unfreeze_embeddings
 RUN_SUFFIX = '_frozen_emb' if FREEZE_EMBEDDINGS else ''
@@ -98,6 +126,8 @@ STAGE1_LATEST_PATH = CHECKPOINT_DIR / 'stage1_latest.pt'
 STAGE2_PATH = CHECKPOINT_DIR / f'stage2_SOL_priming{RUN_SUFFIX}.pt'
 FORCE_RETRAIN_STAGE1 = args.force_retrain_stage1
 RUN_STAGE2 = args.stage in ('both', 'stage2')
+if args.init_stage1 is not None and args.init_stage1.resolve() in (STAGE1_BEST_PATH.resolve(), STAGE1_LATEST_PATH.resolve()):
+    parser.error('--init-stage1 source and destination must differ')
 if not MODEL_PATH.is_dir() or not DATA_PATH.is_dir():
     raise FileNotFoundError('Missing offline assets; run bash setup.sh on a login node first.')
 def duration(seconds):
@@ -132,8 +162,11 @@ print(f'Filesystem free space (not user quota): {shutil.disk_usage(CHECKPOINT_DI
 print('Stage selection:', args.stage, '| smoke:', args.smoke, '| log interval:', args.log_every)
 print('Code:', Path(__file__).resolve(), '| SHA256:', hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12], flush=True)
 print('Stage 1 noise mode:', args.noise_mode, '| schedule:', list(NOISE_SCHEDULE),
-      '| min:', args.noise_min if args.noise_mode == 'uniform' else 'n/a')
-print('Fixed checkpoint validation noise:', S)
+      '| lower schedule:', list(LOWER_SCHEDULE))
+print('Fixed checkpoint validation noise:', S, '| extra epoch validation:', list(EXTRA_VAL_NOISE),
+      '| validation chunks:', N_VALID, '| intermediate interval:', args.val_every)
+if args.init_stage1 is not None:
+    print('Requested warm-start source:', args.init_stage1.resolve())
 
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
@@ -147,8 +180,8 @@ VALID_VOCAB = len(tokenizer)
 
 def make_data(split, n_docs=None, max_windows=None):
     ds = load_from_disk(str(DATA_PATH))[split]
-    if split == 'train':
-        ds = ds.shuffle(seed=SEED)
+    if split in ('train', 'validation'):
+        ds = ds.shuffle(seed=SEED if split == 'train' else SEED + 100)
 
     sequences, labels = [], []
     docs_seen = 0
@@ -296,7 +329,26 @@ def eval_stage1(noise_level=S, seed=123):
             real = (target != -100) & (target != EOS_ID)
             correct += ((logits.argmax(-1) == target) & real).sum().item()
             real_count += real.sum().item()
+            del logits
     return loss_sum / max(target_count, 1), correct / max(real_count, 1)
+
+
+def report_validation(epoch, update, *, epoch_end=False):
+    """Deterministic validation; intermediate checks do not select checkpoints."""
+    levels = (S, *EXTRA_VAL_NOISE) if epoch_end else (S,)
+    results = {}
+    fields = []
+    for t in levels:
+        ce, acc = eval_stage1(noise_level=t)
+        results[t] = (ce, acc)
+        fields.append(f't={t:g}: CE={ce:.4f}, acc={acc:.2%}')
+        append_metrics('stage1_validation.csv', {
+            'epoch': epoch, 'update': update, 'global_update': (epoch - 1) * len(train_loader) + update if epoch else 0,
+            'kind': 'initial' if epoch == 0 else 'epoch' if epoch_end else 'intermediate',
+            'noise_level': t, 'val_ce': ce, 'val_real_token_accuracy': acc,
+        })
+    print(f'[validation] epoch={epoch} | update={update}/{len(train_loader)} | ' + ' | '.join(fields), flush=True)
+    return results
 
 
 @torch.no_grad()
@@ -324,6 +376,9 @@ def _checkpoint_config():
         'noise_schedule': tuple(NOISE_SCHEDULE),
         'noise_mode': args.noise_mode,
         'noise_min': args.noise_min if args.noise_mode == 'uniform' else None,
+        'noise_min_schedule': LOWER_SCHEDULE,
+        'validation_order': 'shuffled_passages_seed_100',
+        'extra_val_noise': EXTRA_VAL_NOISE,
         'noise_scale': 'pretrained_embedding_std',
         'eps_std': float(EPS_STD),
         'effective_batch': BATCH_SIZE,
@@ -431,6 +486,8 @@ else:
         scaler.load_state_dict(last['scaler'])
         stage1_history = last['history']
         initial_metrics = last['initial_metrics']
+        if args.init_stage1 is not None and initial_metrics.get('init_stage1') != str(args.init_stage1.resolve()):
+            raise ValueError('Resume warm-start source differs; use a new --output-dir')
         best_val_loss = last['best_val_loss']
         start_epoch = last['epoch'] + 1
         torch.set_rng_state(last['rng_cpu'])
@@ -438,6 +495,8 @@ else:
         del last
         print('Resuming at epoch', start_epoch)
     elif STAGE1_BEST_PATH.exists():
+        if args.init_stage1 is not None:
+            raise ValueError('Destination contains a best-only checkpoint; use a new --output-dir')
         checkpoint = restore_stage1()
         stage1_history = checkpoint['history']
         initial_metrics = checkpoint['initial_metrics']
@@ -445,9 +504,29 @@ else:
         start_epoch = len(NOISE_SCHEDULE) + 1
         print('Best-only checkpoint found; treating it as completed. Use --force-retrain-stage1 to restart.')
     else:
-        initial_loss, initial_acc = eval_stage1()
-        initial_metrics = {'val_loss': float(initial_loss), 'val_acc': float(initial_acc)}
-        print(f'Initial pretrained at noise={S}: CE {initial_loss:.4f}, acc {initial_acc:.2%}')
+        source_epoch = None
+        if args.init_stage1 is not None:
+            source = torch.load(args.init_stage1, map_location='cpu', weights_only=True)
+            if source.get('stage') != 'stage1' or source.get('version') != 1:
+                raise ValueError('--init-stage1 expects a Stage 1 best checkpoint, not a Stage 2 or latest checkpoint')
+            old = source['config']
+            new = _checkpoint_config()
+            for key in ('generator_name', 'chunk_size', 'vocab_size', 'noise_scale'):
+                if old.get(key) != new.get(key):
+                    raise ValueError(f'Warm-start checkpoint differs in {key}')
+            if old.get('freeze_embeddings', False) != FREEZE_EMBEDDINGS:
+                raise ValueError('Warm-start checkpoint differs in freeze_embeddings')
+            if not math.isclose(float(source['eps_std']), EPS_STD, rel_tol=1e-6):
+                raise ValueError('Warm-start noise scale differs from pretrained embedding scale')
+            model.load_state_dict(source['model'], strict=True)
+            source_epoch = int(source['epoch'])
+            del source
+            print(f'Warm-started from Stage 1 epoch {source_epoch}; new optimizer and validation history', flush=True)
+        initial_loss, initial_acc = report_validation(0, 0, epoch_end=True)[S]
+        initial_metrics = {'val_loss': float(initial_loss), 'val_acc': float(initial_acc),
+                           'init_stage1': str(args.init_stage1.resolve()) if args.init_stage1 is not None else None,
+                           'source_epoch': source_epoch}
+        print(f'Initial {"warm-start" if source_epoch is not None else "pretrained"} at noise={S}: CE {initial_loss:.4f}, acc {initial_acc:.2%}')
         stage1_history = []
         best_val_loss = float('inf')
 
@@ -460,7 +539,7 @@ else:
         epoch_start = time.monotonic()
         total_tokens = 0
         torch.cuda.reset_peak_memory_stats()
-        lower = args.noise_min if args.noise_mode == 'uniform' else noise
+        lower = LOWER_SCHEDULE[epoch - 1]
         print(f'[stage1] Starting epoch {epoch}/{len(NOISE_SCHEDULE)} | t=[{lower:.3g}, {noise:.3g}]')
         for batch_idx, (batch_ids, batch_labels) in enumerate(train_loader, 1):
             optimizer.zero_grad(set_to_none=True)
@@ -512,11 +591,21 @@ else:
                       f'| mean t={batch_noise_mean:.3f} | CE={batch_loss:.4f} | mean CE={train_total / batch_idx:.4f} '
                       f'| acc={acc:.2%} | {rate:,.0f} tok/s | peak VRAM={gpu["peak_reserved_gib"]:.1f} GiB '
                       f'| ETA={duration(eta)}', flush=True)
+            if args.val_every and batch_idx % args.val_every == 0 and batch_idx < len(train_loader):
+                optimizer.zero_grad(set_to_none=True)
+                report_validation(epoch, batch_idx)
+                model.train()
         print(f'[stage1] Epoch training done in {duration(time.monotonic() - epoch_start)}; validating at noise={S:.3g} ...')
-        val_loss, val_acc = eval_stage1(noise_level=S)
+        optimizer.zero_grad(set_to_none=True)
+        validation_results = report_validation(epoch, len(train_loader), epoch_end=True)
+        val_loss, val_acc = validation_results[S]
         row = {'epoch': epoch, 'noise_level': epoch_noise_sum / max(epoch_sequence_count, 1),
                'noise_min': lower, 'noise_max': noise, 'train_loss': train_total / len(train_loader),
                'val_loss': val_loss, 'val_acc': val_acc}
+        for t in EXTRA_VAL_NOISE:
+            ce, accuracy = validation_results[t]
+            row[f'val_loss_t{t:g}'] = ce
+            row[f'val_acc_t{t:g}'] = accuracy
         stage1_history.append(row)
         row.update({'val_perplexity': math.exp(min(val_loss, 700)), 'elapsed_s': time.monotonic() - epoch_start, **gpu_metrics()})
         print(f'[stage1] Epoch {epoch}/{len(NOISE_SCHEDULE)} complete | train CE={row["train_loss"]:.4f} '
@@ -544,7 +633,7 @@ if abs(check_acc - checkpoint['val_acc']) > 0.005 or abs(check_loss - checkpoint
 
 if stage1_history:
     history_df = pd.DataFrame(stage1_history)
-    history_df.plot(x='epoch', y=['train_loss', 'val_loss'], marker='o', figsize=(7, 3))
+    history_df.plot(x='epoch', y=['train_loss', 'val_loss'] + [f'val_loss_t{t:g}' for t in EXTRA_VAL_NOISE if f'val_loss_t{t:g}' in history_df], marker='o', figsize=(8, 4))
     plt.ylabel('Next-token cross-entropy')
     plt.tight_layout()
     plt.savefig(CHECKPOINT_DIR / 'stage1_loss.png', dpi=150)
